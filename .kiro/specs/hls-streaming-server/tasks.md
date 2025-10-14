@@ -139,14 +139,14 @@
     - Include token in player page for stream URL generation
     - _Requirements: 5.2, 6.1_
 
-- [ ] 9. Create sample configuration and media files
-  - [ ] 9.1 Generate sample token configuration file
+- [x] 9. Create sample configuration and media files
+  - [x] 9.1 Generate sample token configuration file
     - Create JSON file with sample tokens and stream associations
     - Include multiple tokens for same stream and different streams
     - Add documentation comments for token file format
     - _Requirements: 4.1, 2.1_
 
-  - [ ] 9.2 Set up sample HLS media files
+  - [x] 9.2 Set up sample HLS media files
     - Create or obtain sample .m3u8 manifest files
     - Include corresponding .ts media segment files
     - Organize files in stream-specific directory structure
