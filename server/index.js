@@ -7,6 +7,7 @@ const TokenService = require('./TokenService');
 const SessionManager = require('./SessionManager');
 const ErrorHandler = require('./ErrorHandler');
 const Logger = require('./Logger');
+const CertificateManager = require('./CertificateManager');
 
 class HLSStreamingServer {
   constructor() {
@@ -31,6 +32,13 @@ class HLSStreamingServer {
       mediaPath: process.env.MEDIA_PATH || './media',
       clientPath: process.env.CLIENT_PATH || './client'
     };
+
+    // Initialize certificate manager
+    this.certificateManager = new CertificateManager({
+      keyPath: this.config.sslKeyPath,
+      certPath: this.config.sslCertPath,
+      configDir: './config'
+    });
   }
 
   /**
@@ -52,6 +60,11 @@ class HLSStreamingServer {
       
       // Set up error handling (must be last)
       this.setupErrorHandling();
+
+      // Print certificate status for development/debugging
+      if (process.env.NODE_ENV !== 'production') {
+        this.certificateManager.printStatus();
+      }
       
       this.logger.logSystemEvent('server_initialized', {
         config: this.config,
@@ -1165,14 +1178,16 @@ class HLSStreamingServer {
    */
   loadSSLCertificates() {
     try {
-      const key = fs.readFileSync(this.config.sslKeyPath, 'utf8');
-      const cert = fs.readFileSync(this.config.sslCertPath, 'utf8');
-      
-      return { key, cert };
+      // Use the certificate manager to load certificates
+      return this.certificateManager.loadCertificates();
     } catch (error) {
       console.error('Failed to load SSL certificates:', error.message);
-      console.log('To generate self-signed certificates for development, run:');
-      console.log(`openssl req -x509 -newkey rsa:4096 -keyout ${this.config.sslKeyPath} -out ${this.config.sslCertPath} -days 365 -nodes`);
+      console.log('\n🔧 To generate development certificates, run:');
+      console.log('   npm run generate-certs');
+      console.log('   or: bash scripts/generate-ssl-certs.sh');
+      console.log('\n📖 For production certificate setup instructions, run:');
+      console.log('   node -e "require(\'./server/CertificateManager\').printProductionInstructions()"');
+      
       throw new Error('SSL certificates not found. HTTPS server requires valid certificates.');
     }
   }

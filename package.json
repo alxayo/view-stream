@@ -7,7 +7,11 @@
     "start": "node server/index.js",
     "dev": "node server/index.js",
     "test": "jest",
-    "test:watch": "jest --watch"
+    "test:watch": "jest --watch",
+    "generate-certs": "node scripts/cert-manager.js generate",
+    "cert-status": "node scripts/cert-manager.js status",
+    "cert-info": "node scripts/cert-manager.js info",
+    "production-cert-help": "node scripts/cert-manager.js production"
   },
   "keywords": [
     "hls",
