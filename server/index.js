@@ -383,7 +383,7 @@ class HLSStreamingServer {
   }
 
   /**
-   * Set up routes (placeholder for now - will be implemented in later tasks)
+   * Set up routes
    */
   setupRoutes() {
     // Health check endpoint
@@ -398,6 +398,9 @@ class HLSStreamingServer {
       });
     });
 
+    // HLS streaming endpoints
+    this.setupHLSRoutes();
+
     // Root endpoint (placeholder)
     this.app.get('/', (req, res) => {
       res.json({
@@ -405,10 +408,232 @@ class HLSStreamingServer {
         version: '1.0.0',
         endpoints: {
           health: '/health',
-          // More endpoints will be added in later tasks
+          manifest: '/stream/:streamId/playlist.m3u8?token=:token',
+          segment: '/stream/:streamId/segment/:segmentName?token=:token'
         }
       });
     });
+  }
+
+  /**
+   * Set up HLS streaming routes with authentication and session management
+   */
+  setupHLSRoutes() {
+    const authMiddleware = this.createAuthenticationMiddleware();
+    const sessionMiddleware = this.createSessionManagementMiddleware();
+
+    // Route to serve HLS manifest files (.m3u8)
+    this.app.get('/stream/:streamId/playlist.m3u8', 
+      authMiddleware,
+      sessionMiddleware,
+      this.handleManifestRequest.bind(this)
+    );
+
+    // Route to serve HLS media segments (.ts files)
+    this.app.get('/stream/:streamId/segment/:segmentName',
+      authMiddleware, 
+      sessionMiddleware,
+      this.handleSegmentRequest.bind(this)
+    );
+  }
+
+  /**
+   * Handle HLS manifest file (.m3u8) requests
+   */
+  async handleManifestRequest(req, res) {
+    try {
+      const { streamId } = req.params;
+      const { token } = req.auth;
+
+      console.log(`Serving manifest for stream ${streamId} with token ${token}`);
+
+      // Construct the path to the manifest file
+      const manifestPath = path.join(this.config.mediaPath, streamId, 'playlist.m3u8');
+
+      // Check if manifest file exists
+      if (!fs.existsSync(manifestPath)) {
+        console.log(`Manifest file not found: ${manifestPath}`);
+        return res.status(404).json({
+          error: 'Stream Not Found',
+          message: `Stream ${streamId} does not exist or manifest file is missing`,
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      // Read the manifest file
+      const manifestContent = fs.readFileSync(manifestPath, 'utf8');
+
+      // Modify the manifest to include token in segment URLs
+      const modifiedManifest = this.addTokenToManifestSegments(manifestContent, token, streamId);
+
+      // Set proper content-type and caching headers for HLS manifests
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      
+      // Add CORS headers for HLS compatibility
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Headers', 'Range');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range');
+
+      // Send the manifest content
+      res.send(modifiedManifest);
+
+      console.log(`Manifest served successfully for stream ${streamId}`);
+
+    } catch (error) {
+      console.error('Error serving manifest:', error);
+      res.status(500).json({
+        error: 'Internal Server Error',
+        message: 'Failed to serve manifest file',
+        timestamp: new Date().toISOString()
+      });
+    }
+  }
+
+  /**
+   * Handle HLS media segment (.ts) requests
+   */
+  async handleSegmentRequest(req, res) {
+    try {
+      const { streamId, segmentName } = req.params;
+      const { token } = req.auth;
+
+      console.log(`Serving segment ${segmentName} for stream ${streamId} with token ${token}`);
+
+      // Validate segment name to prevent directory traversal
+      if (!this.isValidSegmentName(segmentName)) {
+        console.log(`Invalid segment name: ${segmentName}`);
+        return res.status(400).json({
+          error: 'Bad Request',
+          message: 'Invalid segment name',
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      // Construct the path to the segment file
+      const segmentPath = path.join(this.config.mediaPath, streamId, segmentName);
+
+      // Check if segment file exists
+      if (!fs.existsSync(segmentPath)) {
+        console.log(`Segment file not found: ${segmentPath}`);
+        return res.status(404).json({
+          error: 'Segment Not Found',
+          message: `Segment ${segmentName} does not exist for stream ${streamId}`,
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      // Get file stats for content-length and caching
+      const stats = fs.statSync(segmentPath);
+      const fileSize = stats.size;
+      const lastModified = stats.mtime.toUTCString();
+
+      // Set proper content-type and caching headers for media segments
+      res.setHeader('Content-Type', 'video/mp2t');
+      res.setHeader('Content-Length', fileSize);
+      res.setHeader('Last-Modified', lastModified);
+      res.setHeader('Cache-Control', 'public, max-age=3600'); // Cache segments for 1 hour
+      res.setHeader('Accept-Ranges', 'bytes');
+      
+      // Add CORS headers for HLS compatibility
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Headers', 'Range');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range');
+
+      // Handle range requests for efficient streaming
+      const range = req.headers.range;
+      if (range) {
+        const parts = range.replace(/bytes=/, "").split("-");
+        const start = parseInt(parts[0], 10);
+        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+        const chunksize = (end - start) + 1;
+
+        if (start >= fileSize || end >= fileSize) {
+          res.status(416).json({
+            error: 'Range Not Satisfiable',
+            message: 'Requested range not satisfiable',
+            timestamp: new Date().toISOString()
+          });
+          return;
+        }
+
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+        res.setHeader('Content-Length', chunksize);
+
+        // Create read stream for the requested range
+        const stream = fs.createReadStream(segmentPath, { start, end });
+        stream.pipe(res);
+      } else {
+        // Send entire file
+        const stream = fs.createReadStream(segmentPath);
+        stream.pipe(res);
+      }
+
+      console.log(`Segment ${segmentName} served successfully for stream ${streamId}`);
+
+    } catch (error) {
+      console.error('Error serving segment:', error);
+      res.status(500).json({
+        error: 'Internal Server Error',
+        message: 'Failed to serve media segment',
+        timestamp: new Date().toISOString()
+      });
+    }
+  }
+
+  /**
+   * Modify manifest content to include token in segment URLs
+   */
+  addTokenToManifestSegments(manifestContent, token, streamId) {
+    // Split manifest into lines
+    const lines = manifestContent.split('\n');
+    
+    // Process each line
+    const modifiedLines = lines.map(line => {
+      // Check if line is a segment URL (ends with .ts)
+      if (line.trim().endsWith('.ts')) {
+        // Extract just the filename from the line
+        const segmentName = line.trim();
+        
+        // Create the full URL with token
+        return `/stream/${streamId}/segment/${segmentName}?token=${token}`;
+      }
+      
+      // Return other lines unchanged
+      return line;
+    });
+    
+    return modifiedLines.join('\n');
+  }
+
+  /**
+   * Validate segment name to prevent directory traversal attacks
+   */
+  isValidSegmentName(segmentName) {
+    // Check for directory traversal patterns
+    if (segmentName.includes('..') || segmentName.includes('/') || segmentName.includes('\\')) {
+      return false;
+    }
+    
+    // Check for valid segment file extensions
+    if (!segmentName.endsWith('.ts') && !segmentName.endsWith('.m4s')) {
+      return false;
+    }
+    
+    // Check for reasonable filename length
+    if (segmentName.length > 255) {
+      return false;
+    }
+    
+    // Check for valid characters (alphanumeric, dash, underscore, dot)
+    if (!/^[a-zA-Z0-9._-]+$/.test(segmentName)) {
+      return false;
+    }
+    
+    return true;
   }
 
   /**

@@ -63,14 +63,14 @@
     - Create session termination and notification logic
     - _Requirements: 3.1, 3.2, 3.4_
 
-- [ ] 5. Create HLS streaming endpoints
-  - [ ] 5.1 Implement manifest file serving
+- [x] 5. Create HLS streaming endpoints
+  - [x] 5.1 Implement manifest file serving
     - Create route to serve .m3u8 playlist files with token validation
     - Add proper content-type headers for HLS manifests
     - Implement stream-specific manifest serving
     - _Requirements: 1.1, 1.3, 2.1_
 
-  - [ ] 5.2 Implement media segment serving
+  - [x] 5.2 Implement media segment serving
     - Create route to serve .ts media segments with token validation
     - Add proper content-type headers and caching for segments
     - Implement efficient file streaming for large media files
