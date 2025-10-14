@@ -76,7 +76,7 @@
     - Implement efficient file streaming for large media files
     - _Requirements: 1.2, 1.3, 2.1_
 
-  - [ ]* 5.3 Write integration tests for streaming endpoints
+  - [x] 5.3 Write integration tests for streaming endpoints
     - Test manifest serving with valid and invalid tokens
     - Test media segment serving with authentication
     - Test stream-specific access control
