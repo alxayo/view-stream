@@ -398,6 +398,9 @@ class HLSStreamingServer {
       });
     });
 
+    // Client routes
+    this.setupClientRoutes();
+
     // HLS streaming endpoints
     this.setupHLSRoutes();
 
@@ -408,11 +411,436 @@ class HLSStreamingServer {
         version: '1.0.0',
         endpoints: {
           health: '/health',
+          validateToken: '/validate-token',
           manifest: '/stream/:streamId/playlist.m3u8?token=:token',
           segment: '/stream/:streamId/segment/:segmentName?token=:token'
         }
       });
     });
+  }
+
+  /**
+   * Set up client-side routes for token validation and static file serving
+   */
+  setupClientRoutes() {
+    // Token validation endpoint
+    this.app.post('/validate-token', this.handleTokenValidation.bind(this));
+
+    // Serve static client files
+    this.setupStaticFileRoutes();
+  }
+
+  /**
+   * Set up routes to serve static client files (HTML, CSS, JS)
+   */
+  setupStaticFileRoutes() {
+    // Serve main token input page
+    this.app.get('/client', this.handleStaticFile.bind(this, 'index.html'));
+    this.app.get('/client/', this.handleStaticFile.bind(this, 'index.html'));
+    this.app.get('/client/index.html', this.handleStaticFile.bind(this, 'index.html'));
+
+    // Serve player page with token verification
+    this.app.get('/player', this.handlePlayerPageRequest.bind(this));
+
+    // Serve JavaScript files
+    this.app.get('/client/token-validation.js', this.handleStaticFile.bind(this, 'token-validation.js'));
+    this.app.get('/client/hls-player.js', this.handleStaticFile.bind(this, 'hls-player.js'));
+    this.app.get('/client/session-notifications.js', this.handleStaticFile.bind(this, 'session-notifications.js'));
+
+    // Generic static file handler for any other client assets
+    this.app.get('/client/:filename', (req, res) => {
+      const filename = req.params.filename;
+      
+      // Validate filename to prevent directory traversal
+      if (!this.isValidClientFilename(filename)) {
+        return res.status(400).json({
+          error: 'Bad Request',
+          message: 'Invalid filename',
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      this.handleStaticFile(filename, req, res);
+    });
+  }
+
+  /**
+   * Handle serving static client files
+   */
+  async handleStaticFile(filename, req, res) {
+    try {
+      const filePath = path.join(this.config.clientPath, filename);
+
+      // Check if file exists
+      if (!fs.existsSync(filePath)) {
+        console.log(`Static file not found: ${filePath}`);
+        return res.status(404).json({
+          error: 'File Not Found',
+          message: `The requested file ${filename} was not found`,
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      // Get file stats for caching headers
+      const stats = fs.statSync(filePath);
+      const lastModified = stats.mtime.toUTCString();
+      const etag = `"${stats.size}-${stats.mtime.getTime()}"`;
+
+      // Check if client has cached version
+      const ifModifiedSince = req.headers['if-modified-since'];
+      const ifNoneMatch = req.headers['if-none-match'];
+
+      if ((ifModifiedSince && ifModifiedSince === lastModified) || 
+          (ifNoneMatch && ifNoneMatch === etag)) {
+        return res.status(304).end();
+      }
+
+      // Determine content type based on file extension
+      const contentType = this.getContentType(filename);
+
+      // Set appropriate headers
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Last-Modified', lastModified);
+      res.setHeader('ETag', etag);
+      res.setHeader('Cache-Control', 'public, max-age=3600'); // Cache for 1 hour
+      res.setHeader('Content-Length', stats.size);
+
+      // Add security headers for HTML files
+      if (contentType === 'text/html') {
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-XSS-Protection', '1; mode=block');
+      }
+
+      // Stream the file
+      const stream = fs.createReadStream(filePath);
+      stream.pipe(res);
+
+      console.log(`Static file served: ${filename}`);
+
+    } catch (error) {
+      console.error('Error serving static file:', error);
+      res.status(500).json({
+        error: 'Internal Server Error',
+        message: 'Failed to serve static file',
+        timestamp: new Date().toISOString()
+      });
+    }
+  }
+
+  /**
+   * Get content type based on file extension
+   */
+  getContentType(filename) {
+    const ext = path.extname(filename).toLowerCase();
+    
+    const contentTypes = {
+      '.html': 'text/html; charset=utf-8',
+      '.js': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.json': 'application/json; charset=utf-8',
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.gif': 'image/gif',
+      '.svg': 'image/svg+xml',
+      '.ico': 'image/x-icon',
+      '.txt': 'text/plain; charset=utf-8'
+    };
+
+    return contentTypes[ext] || 'application/octet-stream';
+  }
+
+  /**
+   * Validate client filename to prevent directory traversal
+   */
+  isValidClientFilename(filename) {
+    // Check for directory traversal patterns
+    if (filename.includes('..') || filename.includes('/') || filename.includes('\\')) {
+      return false;
+    }
+    
+    // Check for reasonable filename length
+    if (filename.length > 255) {
+      return false;
+    }
+    
+    // Check for valid characters (alphanumeric, dash, underscore, dot)
+    if (!/^[a-zA-Z0-9._-]+$/.test(filename)) {
+      return false;
+    }
+    
+    // Check for valid file extensions
+    const ext = path.extname(filename).toLowerCase();
+    const allowedExtensions = ['.html', '.js', '.css', '.json', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.txt'];
+    
+    if (!allowedExtensions.includes(ext)) {
+      return false;
+    }
+    
+    return true;
+  }
+
+  /**
+   * Handle token validation requests from client
+   */
+  async handleTokenValidation(req, res) {
+    try {
+      const { token } = req.body;
+
+      // Validate request body
+      if (!token) {
+        return res.status(400).json({
+          success: false,
+          error: 'Bad Request',
+          message: 'Token is required',
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      // Validate token format (basic check)
+      if (typeof token !== 'string' || token.trim().length === 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'Bad Request',
+          message: 'Token must be a non-empty string',
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      const trimmedToken = token.trim();
+
+      // Validate token existence and get associated stream
+      const tokenValidation = this.tokenService.validateTokenExists(trimmedToken);
+
+      if (!tokenValidation.isValid) {
+        console.log(`Token validation failed: ${tokenValidation.error} for token ${trimmedToken}`);
+        return res.status(401).json({
+          success: false,
+          error: 'Invalid Token',
+          message: 'The provided token is not valid',
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      // Token is valid - return success response with stream information
+      console.log(`Token validation successful: Token ${trimmedToken} authorized for stream ${tokenValidation.streamId}`);
+      
+      res.json({
+        success: true,
+        message: 'Token is valid',
+        data: {
+          token: trimmedToken,
+          streamId: tokenValidation.streamId,
+          validatedAt: new Date().toISOString()
+        },
+        timestamp: new Date().toISOString()
+      });
+
+    } catch (error) {
+      console.error('Token validation error:', error);
+      res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'An error occurred during token validation',
+        timestamp: new Date().toISOString()
+      });
+    }
+  }
+
+  /**
+   * Handle player page requests with token verification
+   */
+  async handlePlayerPageRequest(req, res) {
+    try {
+      // Extract token from query parameter
+      const token = req.query.token;
+
+      // Check if token is provided
+      if (!token) {
+        console.log('Player page access denied: No token provided');
+        return res.status(401).send(`
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>Access Denied - HLS Player</title>
+            <style>
+              body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; }
+              .error { color: #d32f2f; }
+              .link { color: #1976d2; text-decoration: none; }
+              .link:hover { text-decoration: underline; }
+            </style>
+          </head>
+          <body>
+            <h1 class="error">Access Denied</h1>
+            <p>A valid token is required to access the player.</p>
+            <p><a href="/client" class="link">Go back to token input page</a></p>
+          </body>
+          </html>
+        `);
+      }
+
+      // Validate token format
+      if (typeof token !== 'string' || token.trim().length === 0) {
+        console.log('Player page access denied: Invalid token format');
+        return res.status(400).send(`
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>Invalid Token - HLS Player</title>
+            <style>
+              body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; }
+              .error { color: #d32f2f; }
+              .link { color: #1976d2; text-decoration: none; }
+              .link:hover { text-decoration: underline; }
+            </style>
+          </head>
+          <body>
+            <h1 class="error">Invalid Token</h1>
+            <p>The provided token format is invalid.</p>
+            <p><a href="/client" class="link">Go back to token input page</a></p>
+          </body>
+          </html>
+        `);
+      }
+
+      const trimmedToken = token.trim();
+
+      // Validate token existence and get associated stream
+      const tokenValidation = this.tokenService.validateTokenExists(trimmedToken);
+
+      if (!tokenValidation.isValid) {
+        console.log(`Player page access denied: ${tokenValidation.error} for token ${trimmedToken}`);
+        return res.status(401).send(`
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>Invalid Token - HLS Player</title>
+            <style>
+              body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; }
+              .error { color: #d32f2f; }
+              .link { color: #1976d2; text-decoration: none; }
+              .link:hover { text-decoration: underline; }
+            </style>
+          </head>
+          <body>
+            <h1 class="error">Invalid Token</h1>
+            <p>The provided token is not valid or has expired.</p>
+            <p><a href="/client" class="link">Go back to token input page</a></p>
+          </body>
+          </html>
+        `);
+      }
+
+      // Token is valid - serve the player page with token embedded
+      const playerPagePath = path.join(this.config.clientPath, 'player.html');
+
+      // Check if player page exists
+      if (!fs.existsSync(playerPagePath)) {
+        console.log(`Player page file not found: ${playerPagePath}`);
+        return res.status(500).send(`
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>Server Error - HLS Player</title>
+            <style>
+              body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; }
+              .error { color: #d32f2f; }
+            </style>
+          </head>
+          <body>
+            <h1 class="error">Server Error</h1>
+            <p>Player page is not available at this time.</p>
+          </body>
+          </html>
+        `);
+      }
+
+      // Read the player page template
+      let playerPageContent = fs.readFileSync(playerPagePath, 'utf8');
+
+      // Inject token and stream information into the page
+      playerPageContent = this.injectTokenIntoPlayerPage(playerPageContent, trimmedToken, tokenValidation.streamId);
+
+      // Set appropriate headers
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+
+      // Send the modified player page
+      res.send(playerPageContent);
+
+      console.log(`Player page served successfully for token ${trimmedToken} and stream ${tokenValidation.streamId}`);
+
+    } catch (error) {
+      console.error('Error serving player page:', error);
+      res.status(500).send(`
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="UTF-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
+          <title>Server Error - HLS Player</title>
+          <style>
+            body { font-family: Arial, sans-serif; text-align: center; margin-top: 50px; }
+            .error { color: #d32f2f; }
+          </style>
+        </head>
+        <body>
+          <h1 class="error">Server Error</h1>
+          <p>An error occurred while loading the player page.</p>
+        </body>
+        </html>
+      `);
+    }
+  }
+
+  /**
+   * Inject token and stream information into the player page HTML
+   */
+  injectTokenIntoPlayerPage(htmlContent, token, streamId) {
+    // Create configuration object to inject into the page
+    const playerConfig = {
+      token: token,
+      streamId: streamId,
+      manifestUrl: `/stream/${streamId}/playlist.m3u8?token=${token}`,
+      timestamp: new Date().toISOString()
+    };
+
+    // Look for a placeholder in the HTML to inject the configuration
+    // If no placeholder exists, inject before closing </head> tag
+    const configScript = `
+    <script>
+      window.HLS_PLAYER_CONFIG = ${JSON.stringify(playerConfig, null, 2)};
+      console.log('HLS Player Config loaded:', window.HLS_PLAYER_CONFIG);
+    </script>`;
+
+    // Try to find existing config placeholder
+    if (htmlContent.includes('<!-- HLS_PLAYER_CONFIG -->')) {
+      return htmlContent.replace('<!-- HLS_PLAYER_CONFIG -->', configScript);
+    }
+
+    // Otherwise inject before closing head tag
+    if (htmlContent.includes('</head>')) {
+      return htmlContent.replace('</head>', `${configScript}\n</head>`);
+    }
+
+    // If no head tag, inject at the beginning of body
+    if (htmlContent.includes('<body>')) {
+      return htmlContent.replace('<body>', `<body>\n${configScript}`);
+    }
+
+    // Fallback: prepend to the content
+    return configScript + '\n' + htmlContent;
   }
 
   /**

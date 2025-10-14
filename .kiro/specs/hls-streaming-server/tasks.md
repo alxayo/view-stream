@@ -120,20 +120,20 @@
     - Display user-friendly notifications when token is used elsewhere
     - _Requirements: 3.4, 6.5_
 
-- [ ] 8. Add server-side client routes
-  - [ ] 8.1 Create token validation endpoint
+- [x] 8. Add server-side client routes
+  - [x] 8.1 Create token validation endpoint
     - Implement POST route for token validation from client
     - Add JSON response format for validation results
     - Include proper error codes and messages
     - _Requirements: 5.2, 5.3_
 
-  - [ ] 8.2 Serve static client files
+  - [x] 8.2 Serve static client files
     - Create routes to serve HTML, CSS, and JavaScript files
     - Implement proper content-type headers for static assets
     - Add basic caching headers for client resources
     - _Requirements: 5.1, 6.1_
 
-  - [ ] 8.3 Create player page route with token verification
+  - [x] 8.3 Create player page route with token verification
     - Implement route to serve player page with token validation
     - Add server-side token verification before serving player
     - Include token in player page for stream URL generation
