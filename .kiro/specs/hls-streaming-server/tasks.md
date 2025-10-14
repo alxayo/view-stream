@@ -82,20 +82,20 @@
     - Test stream-specific access control
     - _Requirements: 1.1, 1.2, 1.3_
 
-- [ ] 6. Build web client token input page
-  - [ ] 6.1 Create HTML token input form
+- [x] 6. Build web client token input page
+  - [x] 6.1 Create HTML token input form
     - Build simple HTML page with token input field and submit button
     - Add basic CSS styling for clean user interface
     - Implement form validation and error display elements
     - _Requirements: 5.1, 5.3_
 
-  - [ ] 6.2 Implement token validation AJAX
+  - [x] 6.2 Implement token validation AJAX
     - Write JavaScript to handle form submission via AJAX
     - Add token validation request to server endpoint
     - Implement error handling and user feedback for invalid tokens
     - _Requirements: 5.2, 5.3_
 
-  - [ ] 6.3 Add redirect logic for valid tokens
+  - [x] 6.3 Add redirect logic for valid tokens
     - Implement client-side redirect to player page on successful validation
     - Store validated token for player page usage
     - Add loading states and user feedback during validation
