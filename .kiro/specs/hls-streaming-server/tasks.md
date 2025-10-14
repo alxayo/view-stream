@@ -101,20 +101,20 @@
     - Add loading states and user feedback during validation
     - _Requirements: 5.2_
 
-- [ ] 7. Create HLS video player page
-  - [ ] 7.1 Build HTML5 video player interface
+- [x] 7. Create HLS video player page
+  - [x] 7.1 Build HTML5 video player interface
     - Create HTML page with video element and basic controls
     - Add play, pause, and stop buttons with event handlers
     - Implement responsive design for different screen sizes
     - _Requirements: 5.4, 6.2, 6.3, 6.4_
 
-  - [ ] 7.2 Integrate HLS.js for stream playback
+  - [x] 7.2 Integrate HLS.js for stream playback
     - Add HLS.js library for HLS stream support in browsers
     - Implement stream loading with token-based URLs
     - Add error handling for stream loading failures
     - _Requirements: 6.1, 6.2_
 
-  - [ ] 7.3 Implement session conflict notifications
+  - [x] 7.3 Implement session conflict notifications
     - Add WebSocket or Server-Sent Events for real-time notifications
     - Handle session termination messages from server
     - Display user-friendly notifications when token is used elsewhere

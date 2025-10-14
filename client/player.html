@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HLS Stream Player</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #1a1a1a;
+            color: white;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .header {
+            background: #2d2d2d;
+            padding: 15px 20px;
+            border-bottom: 1px solid #444;
+        }
+
+        .header h1 {
+            font-size: 20px;
+            font-weight: 500;
+        }
+
+        .player-container {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+            max-width: 1200px;
+            margin: 0 auto;
+            width: 100%;
+        }
+
+        .video-wrapper {
+            position: relative;
+            width: 100%;
+            max-width: 800px;
+            background: #000;
+            border-radius: 8px;
+            overflow: hidden;
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.5);
+        }
+
+        #videoPlayer {
+            width: 100%;
+            height: auto;
+            display: block;
+            min-height: 300px;
+        }
+
+        .controls {
+            background: #2d2d2d;
+            padding: 15px 20px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 15px;
+            border-top: 1px solid #444;
+        }
+
+        .control-btn {
+            background: #667eea;
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 6px;
+            font-size: 14px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            min-width: 80px;
+        }
+
+        .control-btn:hover {
+            background: #5a6fd8;
+            transform: translateY(-1px);
+        }
+
+        .control-btn:active {
+            transform: translateY(0);
+        }
+
+        .control-btn:disabled {
+            background: #555;
+            cursor: not-allowed;
+            transform: none;
+        }
+
+        .control-btn.stop {
+            background: #e74c3c;
+        }
+
+        .control-btn.stop:hover {
+            background: #c0392b;
+        }
+
+        .status {
+            margin-top: 20px;
+            text-align: center;
+            padding: 15px;
+            border-radius: 6px;
+            font-size: 14px;
+        }
+
+        .status.loading {
+            background: #3498db;
+            color: white;
+        }
+
+        .status.error {
+            background: #e74c3c;
+            color: white;
+        }
+
+        .status.success {
+            background: #27ae60;
+            color: white;
+        }
+
+        .status.info {
+            background: #f39c12;
+            color: white;
+        }
+
+        .notification {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            background: #e74c3c;
+            color: white;
+            padding: 15px 20px;
+            border-radius: 6px;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+            z-index: 1000;
+            transform: translateX(400px);
+            transition: transform 0.3s ease;
+        }
+
+        .notification.show {
+            transform: translateX(0);
+        }
+
+        .notification .close-btn {
+            background: none;
+            border: none;
+            color: white;
+            font-size: 18px;
+            cursor: pointer;
+            float: right;
+            margin-left: 10px;
+            line-height: 1;
+        }
+
+        /* Responsive Design */
+        @media (max-width: 768px) {
+            .player-container {
+                padding: 10px;
+            }
+
+            .controls {
+                flex-wrap: wrap;
+                gap: 10px;
+                padding: 15px;
+            }
+
+            .control-btn {
+                flex: 1;
+                min-width: 70px;
+                padding: 12px 15px;
+            }
+
+            .header {
+                padding: 12px 15px;
+            }
+
+            .header h1 {
+                font-size: 18px;
+            }
+
+            .notification {
+                right: 10px;
+                left: 10px;
+                transform: translateY(-100px);
+            }
+
+            .notification.show {
+                transform: translateY(0);
+            }
+        }
+
+        @media (max-width: 480px) {
+            .controls {
+                flex-direction: column;
+                gap: 8px;
+            }
+
+            .control-btn {
+                width: 100%;
+                min-width: auto;
+            }
+        }
+
+        /* Loading spinner */
+        .spinner {
+            border: 2px solid #444;
+            border-top: 2px solid #667eea;
+            border-radius: 50%;
+            width: 20px;
+            height: 20px;
+            animation: spin 1s linear infinite;
+            display: inline-block;
+            margin-right: 8px;
+        }
+
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>HLS Stream Player</h1>
+    </div>
+
+    <div class="player-container">
+        <div class="video-wrapper">
+            <video 
+                id="videoPlayer" 
+                controls
+                preload="metadata"
+                poster="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='800' height='450' viewBox='0 0 800 450'%3E%3Crect width='800' height='450' fill='%23000'/%3E%3Ctext x='400' y='225' text-anchor='middle' fill='%23666' font-family='Arial' font-size='24'%3ELoading Stream...%3C/text%3E%3C/svg%3E"
+            >
+                Your browser does not support the video tag.
+            </video>
+            
+            <div class="controls">
+                <button id="playBtn" class="control-btn">Play</button>
+                <button id="pauseBtn" class="control-btn" disabled>Pause</button>
+                <button id="stopBtn" class="control-btn stop" disabled>Stop</button>
+            </div>
+        </div>
+
+        <div id="status" class="status loading">
+            <div class="spinner"></div>
+            Initializing player...
+        </div>
+    </div>
+
+    <!-- Notification for session conflicts -->
+    <div id="notification" class="notification">
+        <button class="close-btn" onclick="hideNotification()">&times;</button>
+        <div id="notificationMessage"></div>
+    </div>
+
+    <!-- HLS.js library -->
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@1.4.12/dist/hls.min.js"></script>
+    
+    <script>
+        // Global variables
+        let video = null;
+        let playBtn = null;
+        let pauseBtn = null;
+        let stopBtn = null;
+        let statusDiv = null;
+
+        // Initialize player when DOM is loaded
+        document.addEventListener('DOMContentLoaded', function() {
+            initializePlayer();
+        });
+
+        function initializePlayer() {
+            // Get DOM elements
+            video = document.getElementById('videoPlayer');
+            playBtn = document.getElementById('playBtn');
+            pauseBtn = document.getElementById('pauseBtn');
+            stopBtn = document.getElementById('stopBtn');
+            statusDiv = document.getElementById('status');
+
+            // Add event listeners for controls
+            playBtn.addEventListener('click', playVideo);
+            pauseBtn.addEventListener('click', pauseVideo);
+            stopBtn.addEventListener('click', stopVideo);
+
+            // Add video event listeners
+            video.addEventListener('loadstart', onLoadStart);
+            video.addEventListener('loadeddata', onLoadedData);
+            video.addEventListener('canplay', onCanPlay);
+            video.addEventListener('play', onPlay);
+            video.addEventListener('pause', onPause);
+            video.addEventListener('ended', onEnded);
+            video.addEventListener('error', onError);
+            video.addEventListener('waiting', onWaiting);
+            video.addEventListener('playing', onPlaying);
+
+            updateStatus('Ready to load stream', 'info');
+        }
+
+        function playVideo() {
+            if (video.paused) {
+                video.play().catch(function(error) {
+                    console.error('Error playing video:', error);
+                    updateStatus('Error playing video: ' + error.message, 'error');
+                });
+            }
+        }
+
+        function pauseVideo() {
+            if (!video.paused) {
+                video.pause();
+            }
+        }
+
+        function stopVideo() {
+            video.pause();
+            video.currentTime = 0;
+            updateControlButtons(false, false, false);
+            updateStatus('Stopped', 'info');
+        }
+
+        // Video event handlers
+        function onLoadStart() {
+            updateStatus('Loading stream...', 'loading');
+            updateControlButtons(false, false, false);
+        }
+
+        function onLoadedData() {
+            updateStatus('Stream loaded successfully', 'success');
+            updateControlButtons(true, false, false);
+        }
+
+        function onCanPlay() {
+            updateStatus('Ready to play', 'success');
+            updateControlButtons(true, false, true);
+        }
+
+        function onPlay() {
+            updateStatus('Playing', 'success');
+            updateControlButtons(false, true, true);
+        }
+
+        function onPause() {
+            updateStatus('Paused', 'info');
+            updateControlButtons(true, false, true);
+        }
+
+        function onEnded() {
+            updateStatus('Stream ended', 'info');
+            updateControlButtons(true, false, false);
+        }
+
+        function onError(event) {
+            const error = video.error;
+            let errorMessage = 'Unknown error occurred';
+            
+            if (error) {
+                switch (error.code) {
+                    case error.MEDIA_ERR_ABORTED:
+                        errorMessage = 'Video playback was aborted';
+                        break;
+                    case error.MEDIA_ERR_NETWORK:
+                        errorMessage = 'Network error occurred';
+                        break;
+                    case error.MEDIA_ERR_DECODE:
+                        errorMessage = 'Video decoding error';
+                        break;
+                    case error.MEDIA_ERR_SRC_NOT_SUPPORTED:
+                        errorMessage = 'Video format not supported';
+                        break;
+                }
+            }
+            
+            console.error('Video error:', error);
+            updateStatus('Error: ' + errorMessage, 'error');
+            updateControlButtons(false, false, false);
+        }
+
+        function onWaiting() {
+            updateStatus('Buffering...', 'loading');
+        }
+
+        function onPlaying() {
+            updateStatus('Playing', 'success');
+            updateControlButtons(false, true, true);
+        }
+
+        // Helper functions
+        function updateControlButtons(playEnabled, pauseEnabled, stopEnabled) {
+            playBtn.disabled = !playEnabled;
+            pauseBtn.disabled = !pauseEnabled;
+            stopBtn.disabled = !stopEnabled;
+        }
+
+        function updateStatus(message, type) {
+            statusDiv.className = 'status ' + type;
+            
+            if (type === 'loading') {
+                statusDiv.innerHTML = '<div class="spinner"></div>' + message;
+            } else {
+                statusDiv.textContent = message;
+            }
+        }
+
+        // Notification functions
+        function showNotification(message) {
+            const notification = document.getElementById('notification');
+            const messageDiv = document.getElementById('notificationMessage');
+            
+            messageDiv.textContent = message;
+            notification.classList.add('show');
+            
+            // Auto-hide after 10 seconds
+            setTimeout(hideNotification, 10000);
+        }
+
+        function hideNotification() {
+            const notification = document.getElementById('notification');
+            notification.classList.remove('show');
+        }
+
+        // Handle session termination (will be used by HLS.js integration)
+        function handleSessionTermination(reason) {
+            stopVideo();
+            showNotification('Your session has been terminated: ' + reason);
+            updateStatus('Session terminated', 'error');
+        }
+
+        // Expose functions for external use
+        window.playerAPI = {
+            showNotification: showNotification,
+            hideNotification: hideNotification,
+            handleSessionTermination: handleSessionTermination,
+            updateStatus: updateStatus
+        };
+    </script>
+    
+    <!-- HLS Player Integration -->
+    <script src="hls-player.js"></script>
+    
+    <!-- Session Notifications -->
+    <script src="session-notifications.js"></script>
+</body>
+</html>
