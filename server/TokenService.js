@@ -1,5 +1,7 @@
 const fs = require('fs');
 const path = require('path');
+const ErrorHandler = require('./ErrorHandler');
+const Logger = require('./Logger');
 
 class TokenService {
   constructor(tokenFilePath = './config/tokens.json') {
@@ -7,6 +9,8 @@ class TokenService {
     this.tokens = new Map();
     this.fileWatcher = null;
     this.isLoading = false;
+    this.errorHandler = new ErrorHandler();
+    this.logger = new Logger({ logLevel: process.env.LOG_LEVEL || 'info' });
   }
 
   /**
@@ -16,10 +20,18 @@ class TokenService {
     try {
       await this.loadTokens();
       this.setupFileWatcher();
-      console.log('TokenService initialized successfully');
+      this.logger.logTokenEvent('service_initialized', {
+        tokenFilePath: this.tokenFilePath,
+        tokenCount: this.tokens.size
+      });
     } catch (error) {
-      console.error('Failed to initialize TokenService:', error.message);
-      throw error;
+      const tokenError = this.errorHandler.createTokenServiceError(
+        'Failed to initialize TokenService',
+        { tokenFilePath: this.tokenFilePath },
+        error
+      );
+      this.errorHandler.logError(tokenError);
+      throw tokenError;
     }
   }
 
@@ -36,53 +48,105 @@ class TokenService {
     try {
       // Check if file exists
       if (!fs.existsSync(this.tokenFilePath)) {
-        console.warn(`Token file not found at ${this.tokenFilePath}. Creating empty token store.`);
+        this.logger.logTokenEvent('file_not_found', {
+          tokenFilePath: this.tokenFilePath,
+          action: 'creating_empty_store'
+        });
         this.tokens.clear();
         this.isLoading = false;
         return;
       }
 
       // Read and parse the token file
-      const fileContent = fs.readFileSync(this.tokenFilePath, 'utf8');
-      const tokenData = JSON.parse(fileContent);
+      let fileContent;
+      let tokenData;
+      
+      try {
+        fileContent = fs.readFileSync(this.tokenFilePath, 'utf8');
+      } catch (error) {
+        throw this.errorHandler.handleFileSystemError(error, 'reading token file', this.tokenFilePath);
+      }
+
+      try {
+        tokenData = JSON.parse(fileContent);
+      } catch (error) {
+        throw this.errorHandler.createTokenServiceError(
+          'Invalid JSON format in token file',
+          { tokenFilePath: this.tokenFilePath },
+          error
+        );
+      }
 
       // Validate the file structure
       if (!tokenData || typeof tokenData !== 'object') {
-        throw new Error('Token file must contain a valid JSON object');
+        throw this.errorHandler.createTokenServiceError(
+          'Token file must contain a valid JSON object',
+          { tokenFilePath: this.tokenFilePath }
+        );
       }
 
       if (!tokenData.tokens || typeof tokenData.tokens !== 'object') {
-        throw new Error('Token file must contain a "tokens" object');
+        throw this.errorHandler.createTokenServiceError(
+          'Token file must contain a "tokens" object',
+          { tokenFilePath: this.tokenFilePath }
+        );
       }
 
       // Clear existing tokens and load new ones
       this.tokens.clear();
+      let validTokenCount = 0;
+      let invalidTokenCount = 0;
       
       for (const [tokenId, tokenInfo] of Object.entries(tokenData.tokens)) {
-        if (!this.validateTokenStructure(tokenId, tokenInfo)) {
-          console.warn(`Skipping invalid token: ${tokenId}`);
-          continue;
-        }
+        try {
+          if (!this.validateTokenStructure(tokenId, tokenInfo)) {
+            this.logger.logTokenEvent('invalid_token_skipped', {
+              tokenId: tokenId.substring(0, 8) + '...',
+              reason: 'invalid_structure'
+            });
+            invalidTokenCount++;
+            continue;
+          }
 
-        this.tokens.set(tokenId, {
-          streamId: tokenInfo.streamId,
-          description: tokenInfo.description || '',
-          createdAt: tokenInfo.createdAt ? new Date(tokenInfo.createdAt) : new Date(),
-          expiresAt: tokenInfo.expiresAt ? new Date(tokenInfo.expiresAt) : null
-        });
+          this.tokens.set(tokenId, {
+            streamId: tokenInfo.streamId,
+            description: tokenInfo.description || '',
+            createdAt: tokenInfo.createdAt ? new Date(tokenInfo.createdAt) : new Date(),
+            expiresAt: tokenInfo.expiresAt ? new Date(tokenInfo.expiresAt) : null
+          });
+          validTokenCount++;
+        } catch (error) {
+          this.logger.logTokenEvent('token_processing_error', {
+            tokenId: tokenId.substring(0, 8) + '...',
+            error: error.message
+          });
+          invalidTokenCount++;
+        }
       }
 
-      console.log(`Loaded ${this.tokens.size} tokens from ${this.tokenFilePath}`);
+      this.logger.logTokenEvent('tokens_loaded', {
+        validTokenCount,
+        invalidTokenCount,
+        tokenFilePath: this.tokenFilePath
+      });
       
     } catch (error) {
-      if (error instanceof SyntaxError) {
-        console.error(`Malformed JSON in token file ${this.tokenFilePath}:`, error.message);
-      } else {
-        console.error(`Error loading tokens from ${this.tokenFilePath}:`, error.message);
+      // If it's already a standardized error, re-throw it
+      if (error.type) {
+        this.errorHandler.logError(error);
+        throw error;
       }
+
+      // Create standardized error for unexpected errors
+      const tokenError = this.errorHandler.createTokenServiceError(
+        'Failed to load tokens',
+        { tokenFilePath: this.tokenFilePath },
+        error
+      );
+      this.errorHandler.logError(tokenError);
       
       // Don't clear existing tokens on error - continue with what we have
-      throw error;
+      throw tokenError;
     } finally {
       this.isLoading = false;
     }
@@ -122,7 +186,11 @@ class TokenService {
   setupFileWatcher() {
     // Clean up existing watcher
     if (this.fileWatcher) {
-      fs.unwatchFile(this.tokenFilePath, this.fileWatcher);
+      try {
+        fs.unwatchFile(this.tokenFilePath, this.fileWatcher);
+      } catch (error) {
+        console.warn('Error cleaning up existing file watcher:', error.message);
+      }
     }
 
     try {
@@ -130,12 +198,30 @@ class TokenService {
       this.fileWatcher = async (curr, prev) => {
         // Only reload if the file was actually modified
         if (curr.mtime > prev.mtime) {
-          console.log('Token file changed, reloading tokens...');
+          this.logger.logTokenEvent('file_changed', {
+            tokenFilePath: this.tokenFilePath,
+            action: 'reloading_tokens'
+          });
           try {
             await this.loadTokens();
-            console.log('Tokens reloaded successfully');
+            this.logger.logTokenEvent('tokens_reloaded', {
+              tokenCount: this.tokens.size
+            });
           } catch (error) {
-            console.error('Failed to reload tokens after file change:', error.message);
+            if (error.type) {
+              // Already a standardized error
+              this.logger.logTokenEvent('reload_failed', {
+                error: error.message,
+                errorType: error.type
+              });
+            } else {
+              const reloadError = this.errorHandler.createTokenServiceError(
+                'Failed to reload tokens after file change',
+                { tokenFilePath: this.tokenFilePath },
+                error
+              );
+              this.errorHandler.logError(reloadError);
+            }
           }
         }
       };
@@ -143,9 +229,18 @@ class TokenService {
       // Watch the token file for changes
       fs.watchFile(this.tokenFilePath, { interval: 1000 }, this.fileWatcher);
 
-      console.log(`File watcher set up for ${this.tokenFilePath}`);
+      this.logger.logTokenEvent('file_watcher_setup', {
+        tokenFilePath: this.tokenFilePath,
+        interval: 1000
+      });
     } catch (error) {
-      console.error('Failed to set up file watcher:', error.message);
+      const watcherError = this.errorHandler.createTokenServiceError(
+        'Failed to set up file watcher',
+        { tokenFilePath: this.tokenFilePath },
+        error
+      );
+      this.errorHandler.logError(watcherError);
+      // Don't throw - file watching is not critical for basic functionality
     }
   }
 

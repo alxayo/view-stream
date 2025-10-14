@@ -1,4 +1,6 @@
 const { EventEmitter } = require('events');
+const ErrorHandler = require('./ErrorHandler');
+const Logger = require('./Logger');
 
 /**
  * SessionManager handles tracking of active client sessions and prevents concurrent token usage
@@ -9,10 +11,21 @@ class SessionManager extends EventEmitter {
     this.sessions = new Map(); // token -> session data
     this.sessionTimeoutMs = 30 * 60 * 1000; // 30 minutes default timeout
     this.cleanupIntervalMs = 5 * 60 * 1000; // 5 minutes cleanup interval
+    this.errorHandler = new ErrorHandler();
+    this.logger = new Logger({ logLevel: process.env.LOG_LEVEL || 'info' });
     
-    // Start periodic cleanup
+    // Start periodic cleanup with error handling
     this.cleanupInterval = setInterval(() => {
-      this.cleanupExpiredSessions();
+      try {
+        this.cleanupExpiredSessions();
+      } catch (error) {
+        const cleanupError = this.errorHandler.createSessionManagementError(
+          'Error during session cleanup',
+          {},
+          error
+        );
+        this.errorHandler.logError(cleanupError);
+      }
     }, this.cleanupIntervalMs);
   }
 
@@ -25,48 +38,90 @@ class SessionManager extends EventEmitter {
    * @returns {object} Session data
    */
   registerSession(token, clientId, streamId, response) {
-    const now = new Date();
-    
-    // Check for existing session with same token (concurrent usage detection)
-    const existingSession = this.sessions.get(token);
-    if (existingSession) {
-      // Notify the previous client about session conflict
-      this.notifySessionConflict(existingSession, 'Token is being used by another client');
+    try {
+      // Validate input parameters
+      if (!token || typeof token !== 'string') {
+        throw this.errorHandler.createValidationError('Token is required and must be a string');
+      }
+      if (!clientId || typeof clientId !== 'string') {
+        throw this.errorHandler.createValidationError('Client ID is required and must be a string');
+      }
+      if (!streamId || typeof streamId !== 'string') {
+        throw this.errorHandler.createValidationError('Stream ID is required and must be a string');
+      }
+      if (!response || typeof response !== 'object') {
+        throw this.errorHandler.createValidationError('Response object is required');
+      }
+
+      const now = new Date();
       
-      // Terminate the previous session
-      this.terminateSession(token, 'Concurrent usage detected - new client connected');
+      // Check for existing session with same token (concurrent usage detection)
+      const existingSession = this.sessions.get(token);
+      if (existingSession) {
+        try {
+          // Notify the previous client about session conflict
+          this.notifySessionConflict(existingSession, 'Token is being used by another client');
+        } catch (notifyError) {
+          // Log notification error but don't fail session registration
+          console.warn('Failed to notify previous client of session conflict:', notifyError.message);
+        }
+        
+        // Terminate the previous session
+        this.terminateSession(token, 'Concurrent usage detected - new client connected');
+        
+        this.emit('concurrentUsageDetected', {
+          token,
+          previousClientId: existingSession.clientId,
+          newClientId: clientId,
+          streamId,
+          detectedAt: now
+        });
+      }
       
-      this.emit('concurrentUsageDetected', {
+      const sessionData = {
         token,
-        previousClientId: existingSession.clientId,
-        newClientId: clientId,
+        clientId,
         streamId,
-        detectedAt: now
+        connectedAt: now,
+        lastActivity: now,
+        ipAddress: response.req?.ip || 'unknown',
+        userAgent: response.req?.get('User-Agent') || 'unknown',
+        response
+      };
+
+      this.sessions.set(token, sessionData);
+      
+      this.logger.logSessionEvent('session_registered', {
+        token: token.substring(0, 8) + '...',
+        clientId,
+        streamId,
+        connectedAt: now,
+        replacedExisting: !!existingSession,
+        ipAddress: sessionData.ipAddress
       });
+
+      this.emit('sessionRegistered', {
+        token,
+        clientId,
+        streamId,
+        connectedAt: now,
+        replacedExisting: !!existingSession
+      });
+
+      return sessionData;
+    } catch (error) {
+      if (error.type) {
+        // Already a standardized error
+        throw error;
+      }
+      
+      const sessionError = this.errorHandler.createSessionManagementError(
+        'Failed to register session',
+        { token: token?.substring(0, 8) + '...', clientId, streamId },
+        error
+      );
+      throw sessionError;
     }
-    
-    const sessionData = {
-      token,
-      clientId,
-      streamId,
-      connectedAt: now,
-      lastActivity: now,
-      ipAddress: response.req?.ip || 'unknown',
-      userAgent: response.req?.get('User-Agent') || 'unknown',
-      response
-    };
-
-    this.sessions.set(token, sessionData);
-    
-    this.emit('sessionRegistered', {
-      token,
-      clientId,
-      streamId,
-      connectedAt: now,
-      replacedExisting: !!existingSession
-    });
-
-    return sessionData;
   }
 
   /**
@@ -112,6 +167,15 @@ class SessionManager extends EventEmitter {
 
     // Remove from active sessions
     this.sessions.delete(token);
+
+    this.logger.logSessionEvent('session_terminated', {
+      token: token.substring(0, 8) + '...',
+      clientId: session.clientId,
+      streamId: session.streamId,
+      reason,
+      terminatedAt: new Date(),
+      ipAddress: session.ipAddress
+    });
 
     this.emit('sessionTerminated', {
       token,
@@ -161,6 +225,11 @@ class SessionManager extends EventEmitter {
     });
 
     if (expiredTokens.length > 0) {
+      this.logger.logSessionEvent('sessions_expired', {
+        count: expiredTokens.length,
+        cleanedAt: now
+      });
+
       this.emit('sessionsExpired', {
         count: expiredTokens.length,
         tokens: expiredTokens,
@@ -204,20 +273,39 @@ class SessionManager extends EventEmitter {
    */
   notifySessionConflict(session, message) {
     try {
-      if (session.response && !session.response.headersSent) {
-        // Send Server-Sent Event notification
-        session.response.write(`event: sessionConflict\n`);
-        session.response.write(`data: ${JSON.stringify({
-          type: 'sessionConflict',
-          message,
-          timestamp: new Date().toISOString(),
-          token: session.token,
-          clientId: session.clientId
-        })}\n\n`);
+      if (!session || typeof session !== 'object') {
+        throw new Error('Invalid session object');
       }
+      
+      if (!session.response) {
+        throw new Error('Session response object not available');
+      }
+      
+      if (session.response.headersSent) {
+        throw new Error('Response headers already sent');
+      }
+
+      // Send Server-Sent Event notification
+      session.response.write(`event: sessionConflict\n`);
+      session.response.write(`data: ${JSON.stringify({
+        type: 'sessionConflict',
+        message,
+        timestamp: new Date().toISOString(),
+        token: session.token,
+        clientId: session.clientId
+      })}\n\n`);
     } catch (error) {
       // Log error but don't throw - notification is best effort
-      console.error('Failed to notify client of session conflict:', error.message);
+      const notifyError = this.errorHandler.createSessionManagementError(
+        'Failed to notify client of session conflict',
+        { 
+          sessionToken: session?.token?.substring(0, 8) + '...',
+          clientId: session?.clientId,
+          message 
+        },
+        error
+      );
+      this.errorHandler.logError(notifyError);
     }
   }
 

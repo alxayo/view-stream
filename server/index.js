@@ -5,12 +5,20 @@ const fs = require('fs');
 const path = require('path');
 const TokenService = require('./TokenService');
 const SessionManager = require('./SessionManager');
+const ErrorHandler = require('./ErrorHandler');
+const Logger = require('./Logger');
 
 class HLSStreamingServer {
   constructor() {
     this.app = express();
     this.tokenService = new TokenService();
     this.sessionManager = new SessionManager();
+    this.errorHandler = new ErrorHandler();
+    this.logger = new Logger({
+      logLevel: process.env.LOG_LEVEL || 'info',
+      enableFile: process.env.ENABLE_FILE_LOGGING === 'true',
+      logFilePath: process.env.LOG_FILE_PATH || './logs/hls-server.log'
+    });
     this.httpsServer = null;
     this.httpServer = null;
     
@@ -33,19 +41,31 @@ class HLSStreamingServer {
       // Initialize services
       await this.tokenService.initialize();
       
+      // Set logger in error handler
+      this.errorHandler.setLogger(this.logger);
+      
       // Set up middleware
       this.setupMiddleware();
       
-      // Set up routes (will be implemented in later tasks)
+      // Set up routes
       this.setupRoutes();
       
-      // Set up error handling
+      // Set up error handling (must be last)
       this.setupErrorHandling();
       
-      console.log('HLS Streaming Server initialized successfully');
+      this.logger.logSystemEvent('server_initialized', {
+        config: this.config,
+        logLevel: this.logger.logLevel
+      });
     } catch (error) {
-      console.error('Failed to initialize server:', error.message);
-      throw error;
+      const initError = this.errorHandler.createError(
+        this.errorHandler.errorTypes.INTERNAL_SERVER_ERROR,
+        'Failed to initialize HLS Streaming Server',
+        { config: this.config },
+        error
+      );
+      this.errorHandler.logError(initError);
+      throw initError;
     }
   }
 
@@ -90,12 +110,8 @@ class HLSStreamingServer {
       next();
     });
 
-    // Request logging middleware
-    this.app.use((req, res, next) => {
-      const timestamp = new Date().toISOString();
-      console.log(`${timestamp} ${req.method} ${req.url} - ${req.ip}`);
-      next();
-    });
+    // HTTP request logging middleware
+    this.app.use(this.logger.createHttpLoggingMiddleware());
 
     // Parse JSON bodies
     this.app.use(express.json({ limit: '1mb' }));
@@ -109,82 +125,84 @@ class HLSStreamingServer {
    * Used for protecting HLS streaming endpoints
    */
   createAuthenticationMiddleware() {
-    return async (req, res, next) => {
-      try {
-        // Extract token from query parameter or Authorization header
-        let token = req.query.token;
-        
-        if (!token) {
-          const authHeader = req.get('Authorization');
-          if (authHeader && authHeader.startsWith('Bearer ')) {
-            token = authHeader.substring(7);
-          }
+    return this.errorHandler.wrapAsync(async (req, res, next) => {
+      // Extract token from query parameter or Authorization header
+      let token = req.query.token;
+      
+      if (!token) {
+        const authHeader = req.get('Authorization');
+        if (authHeader && authHeader.startsWith('Bearer ')) {
+          token = authHeader.substring(7);
         }
-
-        // Check if token is provided
-        if (!token) {
-          return res.status(401).json({
-            error: 'Authentication Required',
-            message: 'Token is required to access this resource',
-            timestamp: new Date().toISOString()
-          });
-        }
-
-        // Extract stream ID from the request path
-        // Expected format: /stream/:streamId/... or similar
-        const streamId = this.extractStreamIdFromPath(req.path);
-        
-        if (!streamId) {
-          return res.status(400).json({
-            error: 'Bad Request',
-            message: 'Stream ID could not be determined from request path',
-            timestamp: new Date().toISOString()
-          });
-        }
-
-        // Validate token existence first
-        const tokenValidation = this.tokenService.validateTokenExists(token);
-        
-        if (!tokenValidation.isValid) {
-          console.log(`Authentication failed: ${tokenValidation.error} for token ${token} on ${req.path}`);
-          return res.status(401).json({
-            error: 'Invalid Token',
-            message: tokenValidation.error,
-            timestamp: new Date().toISOString()
-          });
-        }
-
-        // Check token-stream association
-        const tokenStreamId = tokenValidation.streamId;
-        
-        if (tokenStreamId !== streamId) {
-          console.log(`Authorization failed: Token ${token} not authorized for stream ${streamId} (authorized for ${tokenStreamId})`);
-          return res.status(403).json({
-            error: 'Unauthorized Stream Access',
-            message: 'Token is not authorized to access this stream',
-            timestamp: new Date().toISOString()
-          });
-        }
-
-        // Add token and stream info to request for use by other middleware
-        req.auth = {
-          token: token,
-          streamId: streamId,
-          validatedAt: new Date()
-        };
-
-        console.log(`Authentication successful: Token ${token} authorized for stream ${streamId}`);
-        next();
-
-      } catch (error) {
-        console.error('Authentication middleware error:', error);
-        res.status(500).json({
-          error: 'Authentication Error',
-          message: 'An error occurred during authentication',
-          timestamp: new Date().toISOString()
-        });
       }
-    };
+
+      // Check if token is provided
+      if (!token) {
+        const authError = this.errorHandler.createAuthenticationError(
+          'Token is required to access this resource'
+        );
+        return next(authError);
+      }
+
+      // Extract stream ID from the request path
+      const streamId = this.extractStreamIdFromPath(req.path);
+      
+      if (!streamId) {
+        const validationError = this.errorHandler.createValidationError(
+          'Stream ID could not be determined from request path',
+          { path: req.path }
+        );
+        return next(validationError);
+      }
+
+      // Validate token existence first
+      const tokenValidation = this.tokenService.validateTokenExists(token);
+      
+      if (!tokenValidation.isValid) {
+        this.logger.logAuthEvent('authentication_failed', {
+          error: tokenValidation.error,
+          token: token.substring(0, 8) + '...',
+          path: req.path,
+          ip: req.ip,
+          userAgent: req.get('User-Agent')
+        });
+        const authError = this.errorHandler.handleTokenValidationError(tokenValidation);
+        return next(authError);
+      }
+
+      // Check token-stream association
+      const tokenStreamId = tokenValidation.streamId;
+      
+      if (tokenStreamId !== streamId) {
+        this.logger.logAuthEvent('authorization_failed', {
+          token: token.substring(0, 8) + '...',
+          requestedStream: streamId,
+          authorizedStream: tokenStreamId,
+          path: req.path,
+          ip: req.ip
+        });
+        const authzError = this.errorHandler.createAuthorizationError(
+          'Token is not authorized to access this stream',
+          { requestedStream: streamId, authorizedStream: tokenStreamId }
+        );
+        return next(authzError);
+      }
+
+      // Add token and stream info to request for use by other middleware
+      req.auth = {
+        token: token,
+        streamId: streamId,
+        validatedAt: new Date()
+      };
+
+      this.logger.logAuthEvent('authentication_successful', {
+        token: token.substring(0, 8) + '...',
+        streamId,
+        path: req.path,
+        ip: req.ip
+      });
+      next();
+    });
   }
 
   /**
@@ -213,73 +231,81 @@ class HLSStreamingServer {
    * Should be used after authentication middleware
    */
   createSessionManagementMiddleware() {
-    return (req, res, next) => {
-      try {
-        // This middleware requires authentication to have been completed first
-        if (!req.auth || !req.auth.token) {
-          return res.status(500).json({
-            error: 'Internal Server Error',
-            message: 'Session management middleware requires authentication',
-            timestamp: new Date().toISOString()
-          });
-        }
+    return this.errorHandler.wrapAsync(async (req, res, next) => {
+      // This middleware requires authentication to have been completed first
+      if (!req.auth || !req.auth.token) {
+        const sessionError = this.errorHandler.createSessionManagementError(
+          'Session management middleware requires authentication'
+        );
+        return next(sessionError);
+      }
 
-        const { token, streamId } = req.auth;
-        
-        // Generate a unique client identifier
-        const clientId = this.generateClientId(req);
+      const { token, streamId } = req.auth;
+      
+      // Generate a unique client identifier
+      const clientId = this.generateClientId(req);
 
-        // Check for concurrent usage before registering session
-        const concurrentUsage = this.sessionManager.checkConcurrentUsage(token, clientId);
-        
-        if (concurrentUsage.hasConcurrentUsage) {
-          console.log(`Concurrent usage detected for token ${token}: existing client ${concurrentUsage.existingSession.clientId}, new client ${clientId}`);
-        }
-
-        // Register the session (this will handle concurrent usage detection and termination)
-        const sessionData = this.sessionManager.registerSession(token, clientId, streamId, res);
-
-        // Add session info to request for use by other middleware/routes
-        req.session = {
-          sessionData,
-          isNewSession: true,
-          hadConcurrentUsage: concurrentUsage.hasConcurrentUsage,
-          previousSession: concurrentUsage.existingSession
-        };
-
-        // Set up response headers for Server-Sent Events if this is a streaming request
-        if (this.isStreamingRequest(req)) {
-          res.setHeader('Content-Type', 'text/event-stream');
-          res.setHeader('Cache-Control', 'no-cache');
-          res.setHeader('Connection', 'keep-alive');
-          res.setHeader('Access-Control-Allow-Origin', '*');
-          res.setHeader('Access-Control-Allow-Headers', 'Cache-Control');
-        }
-
-        // Update activity timestamp for this request
-        this.sessionManager.updateActivity(token);
-
-        // Log session activity
-        console.log(`Session activity: Token ${token}, Client ${clientId}, Stream ${streamId}, Path ${req.path}`);
-
-        // Set up cleanup when client disconnects
-        req.on('close', () => {
-          console.log(`Client disconnected: ${clientId} for token ${token}`);
-          // Note: We don't immediately terminate the session here as the client might reconnect
-          // Sessions are cleaned up by the periodic cleanup process based on inactivity
-        });
-
-        next();
-
-      } catch (error) {
-        console.error('Session management middleware error:', error);
-        res.status(500).json({
-          error: 'Session Management Error',
-          message: 'An error occurred during session management',
-          timestamp: new Date().toISOString()
+      // Check for concurrent usage before registering session
+      const concurrentUsage = this.sessionManager.checkConcurrentUsage(token, clientId);
+      
+      if (concurrentUsage.hasConcurrentUsage) {
+        this.logger.logSessionEvent('concurrent_usage_detected', {
+          token: token.substring(0, 8) + '...',
+          existingClientId: concurrentUsage.existingSession.clientId,
+          newClientId: clientId,
+          streamId,
+          ip: req.ip
         });
       }
-    };
+
+      // Register the session (this will handle concurrent usage detection and termination)
+      const sessionData = this.sessionManager.registerSession(token, clientId, streamId, res);
+
+      // Add session info to request for use by other middleware/routes
+      req.session = {
+        sessionData,
+        isNewSession: true,
+        hadConcurrentUsage: concurrentUsage.hasConcurrentUsage,
+        previousSession: concurrentUsage.existingSession
+      };
+
+      // Set up response headers for Server-Sent Events if this is a streaming request
+      if (this.isStreamingRequest(req)) {
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Headers', 'Cache-Control');
+      }
+
+      // Update activity timestamp for this request
+      this.sessionManager.updateActivity(token);
+
+      // Log session activity
+      this.logger.logSessionEvent('session_activity', {
+        token: token.substring(0, 8) + '...',
+        clientId,
+        streamId,
+        path: req.path,
+        ip: req.ip,
+        isNewSession: req.session.isNewSession,
+        hadConcurrentUsage: req.session.hadConcurrentUsage
+      });
+
+      // Set up cleanup when client disconnects
+      req.on('close', () => {
+        this.logger.logSessionEvent('client_disconnected', {
+          clientId,
+          token: token.substring(0, 8) + '...',
+          streamId,
+          ip: req.ip
+        });
+        // Note: We don't immediately terminate the session here as the client might reconnect
+        // Sessions are cleaned up by the periodic cleanup process based on inactivity
+      });
+
+      next();
+    });
   }
 
   /**
@@ -416,6 +442,53 @@ class HLSStreamingServer {
           segment: '/stream/:streamId/segment/:segmentName?token=:token'
         }
       });
+    });
+  }
+
+  /**
+   * Set up comprehensive error handling middleware
+   */
+  setupErrorHandling() {
+    // 404 handler for unmatched routes
+    this.app.use((req, res, next) => {
+      const notFoundError = this.errorHandler.createNotFoundError(
+        `Route not found: ${req.method} ${req.path}`,
+        { method: req.method, path: req.path, ip: req.ip }
+      );
+      next(notFoundError);
+    });
+
+    // Global error handler (must be last middleware)
+    this.app.use(this.errorHandler.createExpressErrorHandler());
+
+    // Handle uncaught exceptions
+    process.on('uncaughtException', (error) => {
+      const uncaughtError = this.errorHandler.createError(
+        this.errorHandler.errorTypes.INTERNAL_SERVER_ERROR,
+        'Uncaught exception occurred',
+        {},
+        error
+      );
+      this.errorHandler.logError(uncaughtError);
+      
+      // Graceful shutdown
+      console.error('Uncaught exception, shutting down gracefully...');
+      this.shutdown();
+    });
+
+    // Handle unhandled promise rejections
+    process.on('unhandledRejection', (reason, promise) => {
+      const rejectionError = this.errorHandler.createError(
+        this.errorHandler.errorTypes.INTERNAL_SERVER_ERROR,
+        'Unhandled promise rejection',
+        { promise: promise.toString() },
+        reason instanceof Error ? reason : new Error(String(reason))
+      );
+      this.errorHandler.logError(rejectionError);
+      
+      // Graceful shutdown
+      console.error('Unhandled promise rejection, shutting down gracefully...');
+      this.shutdown();
     });
   }
 
@@ -584,28 +657,26 @@ class HLSStreamingServer {
   /**
    * Handle token validation requests from client
    */
-  async handleTokenValidation(req, res) {
-    try {
+  handleTokenValidation(req, res, next) {
+    return this.errorHandler.wrapAsync(async (req, res, next) => {
       const { token } = req.body;
 
       // Validate request body
       if (!token) {
-        return res.status(400).json({
-          success: false,
-          error: 'Bad Request',
-          message: 'Token is required',
-          timestamp: new Date().toISOString()
-        });
+        const validationError = this.errorHandler.createValidationError(
+          'Token is required',
+          { body: req.body }
+        );
+        return next(validationError);
       }
 
       // Validate token format (basic check)
       if (typeof token !== 'string' || token.trim().length === 0) {
-        return res.status(400).json({
-          success: false,
-          error: 'Bad Request',
-          message: 'Token must be a non-empty string',
-          timestamp: new Date().toISOString()
-        });
+        const validationError = this.errorHandler.createValidationError(
+          'Token must be a non-empty string',
+          { tokenType: typeof token, tokenLength: token?.length }
+        );
+        return next(validationError);
       }
 
       const trimmedToken = token.trim();
@@ -614,17 +685,22 @@ class HLSStreamingServer {
       const tokenValidation = this.tokenService.validateTokenExists(trimmedToken);
 
       if (!tokenValidation.isValid) {
-        console.log(`Token validation failed: ${tokenValidation.error} for token ${trimmedToken}`);
-        return res.status(401).json({
-          success: false,
-          error: 'Invalid Token',
-          message: 'The provided token is not valid',
-          timestamp: new Date().toISOString()
+        this.logger.logTokenEvent('validation_failed', {
+          error: tokenValidation.error,
+          token: trimmedToken.substring(0, 8) + '...',
+          ip: req.ip,
+          userAgent: req.get('User-Agent')
         });
+        const authError = this.errorHandler.handleTokenValidationError(tokenValidation);
+        return next(authError);
       }
 
       // Token is valid - return success response with stream information
-      console.log(`Token validation successful: Token ${trimmedToken} authorized for stream ${tokenValidation.streamId}`);
+      this.logger.logTokenEvent('validation_successful', {
+        token: trimmedToken.substring(0, 8) + '...',
+        streamId: tokenValidation.streamId,
+        ip: req.ip
+      });
       
       res.json({
         success: true,
@@ -636,16 +712,7 @@ class HLSStreamingServer {
         },
         timestamp: new Date().toISOString()
       });
-
-    } catch (error) {
-      console.error('Token validation error:', error);
-      res.status(500).json({
-        success: false,
-        error: 'Internal Server Error',
-        message: 'An error occurred during token validation',
-        timestamp: new Date().toISOString()
-      });
-    }
+    })(req, res, next);
   }
 
   /**
@@ -1220,6 +1287,41 @@ class HLSStreamingServer {
     
     await Promise.all(shutdownPromises);
     console.log('Server shutdown complete');
+  }
+
+  /**
+   * Graceful shutdown of the server
+   */
+  async shutdown() {
+    this.logger.logSystemEvent('shutdown_initiated');
+    
+    try {
+      // Stop accepting new connections
+      if (this.httpsServer) {
+        this.httpsServer.close();
+        this.logger.logSystemEvent('https_server_closed');
+      }
+      if (this.httpServer) {
+        this.httpServer.close();
+        this.logger.logSystemEvent('http_server_closed');
+      }
+
+      // Clean up services
+      if (this.sessionManager) {
+        this.sessionManager.destroy();
+        this.logger.logSystemEvent('session_manager_destroyed');
+      }
+      if (this.tokenService) {
+        this.tokenService.destroy();
+        this.logger.logSystemEvent('token_service_destroyed');
+      }
+
+      this.logger.logSystemEvent('shutdown_completed');
+      process.exit(0);
+    } catch (error) {
+      this.logger.logSystemEvent('shutdown_error', { error: error.message });
+      process.exit(1);
+    }
   }
 }
 
