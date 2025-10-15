@@ -48,7 +48,7 @@
                 
                 // Small delay to show success message, then redirect
                 setTimeout(() => {
-                    window.location.href = '/player';
+                    window.location.href = `/player?token=${encodeURIComponent(token)}`;
                 }, 1000);
             } else {
                 showError('Invalid token');
@@ -103,7 +103,7 @@
         }
 
         const data = await response.json();
-        return data.valid === true;
+        return data.success === true;
     }
 
     /**
@@ -163,8 +163,9 @@
         }
     });
 
-})();    // Util
-ity functions for token management (can be used by other pages)
+})();
+
+    // Utility functions for token management (can be used by other pages)
     window.TokenManager = {
         /**
          * Get stored token
@@ -201,6 +202,6 @@ ity functions for token management (can be used by other pages)
         const storedToken = window.TokenManager.getStoredToken();
         if (storedToken && window.TokenManager.isTokenRecentlyValidated()) {
             // Auto-redirect to player if token is still valid
-            window.location.href = '/player';
+            window.location.href = `/player?token=${encodeURIComponent(storedToken)}`;
         }
     }

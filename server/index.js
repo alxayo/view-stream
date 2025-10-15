@@ -101,7 +101,7 @@ class HLSStreamingServer {
       res.setHeader('X-XSS-Protection', '1; mode=block');
       
       // Content Security Policy
-      res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'");
+      res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' https://cdn.jsdelivr.net");
       
       next();
     });
@@ -442,6 +442,9 @@ class HLSStreamingServer {
 
     // HLS streaming endpoints
     this.setupHLSRoutes();
+
+    // Session notifications endpoint
+    this.setupNotificationsRoute();
 
     // Root endpoint (placeholder)
     this.app.get('/', (req, res) => {
@@ -943,6 +946,79 @@ class HLSStreamingServer {
       sessionMiddleware,
       this.handleSegmentRequest.bind(this)
     );
+  }
+
+  /**
+   * Set up notifications route for Server-Sent Events
+   */
+  setupNotificationsRoute() {
+    // Session notifications endpoint with token authentication
+    this.app.get('/notifications', this.errorHandler.wrapAsync(async (req, res) => {
+      // Extract token from query parameter
+      const token = req.query.token;
+      
+      if (!token) {
+        return res.status(401).json({
+          error: 'Authentication Required',
+          message: 'Token required for session notifications'
+        });
+      }
+
+      // Validate token
+      const tokenValidation = this.tokenService.validateTokenExists(token);
+      if (!tokenValidation.isValid) {
+        return res.status(401).json({
+          error: 'Invalid Token',
+          message: 'The provided token is not valid'
+        });
+      }
+
+      // Set up Server-Sent Events
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': 'Cache-Control'
+      });
+
+      // Send initial connection confirmation
+      res.write(`event: connected\n`);
+      res.write(`data: ${JSON.stringify({
+        type: 'connected',
+        message: 'Session notification stream established',
+        timestamp: new Date().toISOString(),
+        token: token.substring(0, 8) + '...'
+      })}\n\n`);
+
+      // Keep connection alive with periodic heartbeat
+      const heartbeatInterval = setInterval(() => {
+        if (res.destroyed) {
+          clearInterval(heartbeatInterval);
+          return;
+        }
+        
+        res.write(`event: heartbeat\n`);
+        res.write(`data: ${JSON.stringify({
+          type: 'heartbeat',
+          timestamp: new Date().toISOString()
+        })}\n\n`);
+      }, 30000); // 30 second heartbeat
+
+      // Clean up on client disconnect
+      req.on('close', () => {
+        clearInterval(heartbeatInterval);
+        this.logger.logSessionEvent('notification_stream_closed', {
+          token: token.substring(0, 8) + '...',
+          ip: req.ip
+        });
+      });
+
+      this.logger.logSessionEvent('notification_stream_opened', {
+        token: token.substring(0, 8) + '...',
+        ip: req.ip
+      });
+    }));
   }
 
   /**

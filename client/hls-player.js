@@ -20,7 +20,7 @@ class HLSPlayer {
 
             // Validate token and get stream info
             const streamInfo = await this.validateToken(this.token);
-            this.streamId = streamInfo.streamId;
+            this.streamId = streamInfo.data ? streamInfo.data.streamId : streamInfo.streamId;
 
             // Initialize HLS.js
             await this.initializeHLS();
